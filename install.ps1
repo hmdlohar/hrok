@@ -28,3 +28,4 @@ if (-not (($userPath -split ';') -contains $dir)) {
 }
 Write-Host 'Run:      hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp'
 Write-Host 'Service:  hrok --startup --server=... --local=3000 --subdomain=myapp   (one UAC prompt)'
+Write-Host 'Proxy:    hrok --server=... --tcp=10000 --proxy=USER:PASS   (this machine''s IP as an HTTP proxy)'

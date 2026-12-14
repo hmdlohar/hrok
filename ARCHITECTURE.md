@@ -17,6 +17,16 @@ public request
 Return path is the reverse. One client WebSocket multiplexes N public
 TCP sessions via `sessionId`.
 
+Raw TCP tunnels (`--tcp=PORT`) skip Caddy: the server binds that exact
+port on `0.0.0.0` and pipes bytes straight down the same ws. This exists
+for protocols an HTTP router can't carry — mainly a forward proxy, whose
+requests name the *target* host (`CONNECT google.com:443`), never our
+subdomain, so Caddy/nginx `http` routing has nowhere to send them:
+
+```
+robot -> VPS:10000 (0.0.0.0, no Caddy) ══ws══▶ hrok client --proxy -> internet (home IP)
+```
+
 ## Components
 
 - **`server.js`** — `ws` signaling server on `SIGNALING_PORT` (default
@@ -62,8 +72,8 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
 
 | Direction | Type | Fields | Meaning |
 |---|---|---|---|
-| C→S | `REQUEST_TUNNEL` | `requestedSubdomain?` | Ask for a tunnel |
-| S→C | `TUNNEL_ASSIGNED` | `publicPort, subdomain, fullUrl` | Tunnel ready |
+| C→S | `REQUEST_TUNNEL` | `requestedSubdomain?`, `tcpPort?` | Ask for a tunnel. `tcpPort` set → raw TCP tunnel on that exact public port (subdomain ignored) |
+| S→C | `TUNNEL_ASSIGNED` | `publicPort, subdomain, fullUrl` | Tunnel ready. TCP tunnels: `subdomain: null`, `fullUrl: tcp://<BASE_DOMAIN>:<port>` |
 | S→C | `NEW_CONNECTION` | `sessionId` | New public TCP hit, dial local |
 | both | `DATA` | `sessionId, payload(b64)` | Bytes for that session |
 | both | `CLOSE_CONNECTION` | `sessionId` | Peer closed, free the session |
@@ -247,6 +257,32 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
   bind error or exhaustion → `ERROR` + close. A ws that closes mid-bind
   has its server closed in the `listen` callback.
 
+- `tcpPort` must be an integer inside `TCP_PORT_RANGE_START..END`;
+  unset range → `ERROR 'TCP tunnels are disabled'`. Taken port → same
+  `probeOwner` check as subdomains: dead owner reaped and the port handed
+  over (reconnect case); live owner keeps it and the claimant gets
+  `ERROR` (no suffix equivalent for a fixed port). `EADDRINUSE` from a
+  foreign process → `ERROR`, no fallback port.
+
+## Built-in proxy (`--proxy=USER:PASS`)
+
+The client starts a plain HTTP forward proxy (`http` + `net`, no deps) on
+a random `127.0.0.1` port and uses it as its `--local` target, so the
+tunnel, reconnect and dial retry apply unchanged. Meant to pair with
+`--tcp` so the robot can browse from the client machine's IP (home/office
+IP instead of a datacenter or shared residential pool).
+
+- `CONNECT host:port` (https) → raw pipe; TLS stays end-to-end, the
+  proxy sees only host:port. Absolute-URL `http://` requests are relayed
+  one by one. Anything else → 400.
+- Auth is mandatory: `Proxy-Authorization: Basic` compared with
+  `timingSafeEqual`; missing/wrong → 407. `--proxy` without `USER:PASS`
+  exits 1, so it can never run as an open proxy.
+- Caveats: Basic credentials cross robot→VPS in clear (standard for HTTP
+  proxies; `ponytail:` in `client.js`). An authed user can also reach the
+  client machine's localhost/LAN. With `--startup` the password is stored
+  in the service definition.
+
 ## Config
 
 `.env` (server):
@@ -255,6 +291,7 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
 |---|---|---|
 | `SIGNALING_PORT` | `8081` | Client `--server=` must match. Non-integer port vars → exit 1 at startup |
 | `PORT_RANGE_START/END` | `9000/9100` | Inclusive; raise for >101 tunnels |
+| `TCP_PORT_RANGE_START/END` | unset (off) | Ports clients may claim with `--tcp`, bound on `0.0.0.0`. Must not overlap `PORT_RANGE`. Open the same range in UFW |
 | `BASE_DOMAIN` | `local.test` | `SETUP.md` writes the real domain |
 | `HTTPS_ENABLED` | `false` | `false` → `http://` hosts; `true` → `https://`, Caddy does ACME on :443 |
 | `CADDYFILE_PATH` | `/etc/caddy/Caddyfile` | Dev override (e.g. a temp file) |
@@ -304,7 +341,11 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
    existing sites. See `SETUP.md §2b`.
 - **Firewall:** signaling port must be reachable by clients; `9000-9100`
   only needs localhost (Caddy dials it) and the server binds them to
-  `127.0.0.1` anyway. `SETUP.md` opens `22/80/443/8081`.
+  `127.0.0.1` anyway. `SETUP.md` opens `22/80/443/8081`, plus the
+  `TCP_PORT_RANGE` if raw TCP tunnels are enabled.
+- **Raw TCP tunnels are public.** Whatever the client exposes with `--tcp`
+  is reachable by anyone who can reach the VPS port; the app behind it
+  must do its own auth (the built-in proxy does).
 
 ## Verify a change
 
@@ -312,7 +353,11 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
 node --check server.js client.js CaddyManager.js e2e.js
 npm test   # e2e.js: assign + echo, port-conflict skip, loopback-only
            # bind, invalid subdomain, one tunnel per ws, garbage frame,
-           # dead-owner takeover, disconnect cleanup
+           # dead-owner takeover, disconnect cleanup, tcp tunnel public
+           # bind + proxy CONNECT/http + 407, tcp range + live owner,
+           # tcp port released on disconnect
+# proxy by hand: hrok --tcp=PORT --proxy=u:p, then
+# curl -x http://u:p@VPS:PORT https://api.ipify.org  -> client machine's IP
 # still manual: assign tunnel -> TCP echo through it ->
 # invalid subdomain rejected+closed -> disconnect removes route ->
 # garbage frame ('not json') crashes nothing ->

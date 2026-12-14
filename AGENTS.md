@@ -15,10 +15,14 @@ fixes the root cause, delete before you add, reuse before you invent.
 - Node 20+, deps: `ws`, `dotenv` (runtime) + `node-windows` (WinSW SCM
   binary only) + `@yao-pkg/pkg` (devDep, exe packaging). Keep it that way.
 - `server.js` — signaling (`ws` on `SIGNALING_PORT`, default 8081) + one
-  `net.createServer` per tunnel on ports `9000-9100`. Owns `clientTunnels`
-  (port → tunnel) and `subdomainMap` (subdomain → port).
+  `net.createServer` per tunnel on ports `9000-9100` (loopback), or on the
+  exact `--tcp` port on `0.0.0.0` for raw TCP tunnels (`TCP_PORT_RANGE`,
+  no Caddy). Owns `clientTunnels` (port → tunnel) and `subdomainMap`
+  (subdomain → port).
 - `client.js` — dials `--server=` (default `ws://localhost:8081`), bridges
   sessions to `--local=` port. CLI: `--server= --local= --subdomain=`,
+  `--tcp=PORT` (raw public TCP port instead of a subdomain),
+  `--proxy=USER:PASS` (built-in HTTP forward proxy as the local target),
   plus `--startup` / `--remove` (OS service verbs: WinSW / systemd / launchd;
   `--user` = per-user unit, no sudo, Linux/macOS only).
 - `CaddyManager.js` — owns ONLY the snippet `hrok-tunnels.caddy` next to
@@ -40,12 +44,12 @@ fixes the root cause, delete before you add, reuse before you invent.
 - `dist/` — pkg-built exes (`hrok.exe` Windows, `hrok` Linux x64). Gitignored; built by
   `npm run build:win` / `build:linux` or the tag-triggered GitHub Action.
   Winsw.exe is embedded as a pkg asset and extracted at `--startup` time.
-- `.env` — `SIGNALING_PORT, PORT_RANGE_START/END, BASE_DOMAIN,
+- `.env` — `SIGNALING_PORT, PORT_RANGE_START/END, TCP_PORT_RANGE_START/END (unset = raw TCP off), BASE_DOMAIN,
   HTTPS_ENABLED, CADDYFILE_PATH (dev override), CADDY_RELOAD_COMMAND (dev override)`.
 
 ## Wire protocol (don't break this)
 
-- Client → server: `REQUEST_TUNNEL { requestedSubdomain }`,
+- Client → server: `REQUEST_TUNNEL { requestedSubdomain, tcpPort? }`,
   `DATA { sessionId, payload(base64) }`, `CLOSE_CONNECTION { sessionId }`.
 - Server → client: `TUNNEL_ASSIGNED { publicPort, subdomain, fullUrl }`,
   `NEW_CONNECTION { sessionId }`, `DATA`, `CLOSE_CONNECTION`, `ERROR`.

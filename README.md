@@ -43,6 +43,18 @@ hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
 | `--server=` | `ws://localhost:8081` | your hrok server |
 | `--local=` | `127.0.0.1:3000` | `PORT` or `HOST:PORT` to expose |
 | `--subdomain=` | random | `a-z0-9-`, max 63 chars |
+| `--tcp=` | — | Raw public TCP port on the server instead of a subdomain (no Caddy). Server must allow it in `TCP_PORT_RANGE_START/END` |
+| `--proxy=` | — | `USER:PASS`. Run a built-in HTTP proxy (CONNECT + http) and tunnel to it instead of `--local` |
+
+### Use this machine's IP as a proxy
+
+```bash
+hrok --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+# robot/browser proxy: http://robot:<secret>@<VPS_IP>:10000
+```
+
+Service: same flags with `--startup` (service `hrok-tcp10000`); remove with
+`hrok --remove --tcp=10000`.
 
 The client reconnects on its own and keeps its subdomain across blips.
 

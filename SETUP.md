@@ -100,6 +100,10 @@ PORT_RANGE_START=9000
 PORT_RANGE_END=9100
 BASE_DOMAIN=<your-domain>
 HTTPS_ENABLED=true
+# Optional: raw TCP tunnels (hrok --tcp=PORT, e.g. the built-in proxy).
+# Leave out to disable. Must not overlap PORT_RANGE.
+TCP_PORT_RANGE_START=10000
+TCP_PORT_RANGE_END=10049
 ```
 
 ## 4. Firewall
@@ -113,7 +117,10 @@ sudo ufw --force enable
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw allow 8081/tcp  # signaling; clients dial this
+sudo ufw allow 10000:10049/tcp  # only if TCP_PORT_RANGE is set (raw TCP tunnels)
 ```
+
+Cloud VPS? Open the same ports in the provider's firewall/security group.
 
 `9000-9100` stays localhost-only (Caddy dials it). The server binds those
 ports to `127.0.0.1`, so they're unreachable from outside even without
@@ -141,6 +148,10 @@ From your laptop:
 ```bash
 node client.js --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
 # visit https://myapp.<your-domain>
+
+# raw TCP tunnel + built-in proxy (needs TCP_PORT_RANGE):
+node client.js --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+curl -x http://robot:<secret>@<VPS_IP>:10000 https://api.ipify.org   # prints the client machine's IP
 ```
 
 ## 7. Binary clients (end users, no Node needed)
@@ -183,6 +194,14 @@ Start with the machine / survive crashes as a Windows service:
 # logs: <exe dir>\daemon\hrok-myapp.out.log / .err.log
 
 .\hrok.exe --remove --subdomain=myapp   # stop + uninstall
+```
+
+Use this Windows machine's IP as a proxy (server needs `TCP_PORT_RANGE`, §3):
+
+```powershell
+.\hrok.exe --startup --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+# service 'hrok-tcp10000'; proxy URL: http://robot:<secret>@<VPS_IP>:10000
+.\hrok.exe --remove --tcp=10000
 ```
 
 Notes for support:

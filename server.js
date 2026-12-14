@@ -15,6 +15,10 @@ function envInt(name, def) {
 const SIGNALING_PORT = envInt('SIGNALING_PORT', 8081);
 const PORT_RANGE_START = envInt('PORT_RANGE_START', 9000);
 const PORT_RANGE_END = envInt('PORT_RANGE_END', 9100);
+// Raw TCP tunnels (client --tcp=PORT): the exact port is bound on 0.0.0.0,
+// no subdomain, no Caddy. Unset = feature off. Must not overlap 9000-9100.
+const TCP_PORT_RANGE_START = envInt('TCP_PORT_RANGE_START', 0);
+const TCP_PORT_RANGE_END = envInt('TCP_PORT_RANGE_END', 0);
 const BASE_DOMAIN = process.env.BASE_DOMAIN || 'local.test';
 const HTTPS_ENABLED = process.env.HTTPS_ENABLED === 'true';
 
@@ -74,7 +78,7 @@ function rejectAndClose(ws, message) {
 function syncCaddy() {
     const tunnelConfig = new Map();
     for (const [, info] of clientTunnels) {
-        tunnelConfig.set(info.subdomain, info.publicPort);
+        if (!info.tcp) tunnelConfig.set(info.subdomain, info.publicPort);
     }
     caddy.updateCaddyfile(tunnelConfig);
 }
@@ -83,9 +87,10 @@ function cleanupTunnels(ws) {
     let changed = false;
     for (const [port, info] of clientTunnels) {
         if (info.ws === ws) {
-            console.log(`Client on port ${port} (${info.subdomain}) disconnected`);
+            console.log(`Client on port ${port} (${info.tcp ? 'tcp' : info.subdomain}) disconnected`);
             try { info.publicServer.close(); } catch (e) {}
             clientTunnels.delete(port);
+            if (info.tcp) continue;
             subdomainMap.delete(info.subdomain);
             changed = true;
         }
@@ -109,7 +114,8 @@ wss.on('connection', (ws) => {
         if (!msg || typeof msg !== 'object') return;
 
         if (msg.type === 'REQUEST_TUNNEL') {
-            handleTunnelRequest(ws, msg.requestedSubdomain, sessions);
+            if (msg.tcpPort !== undefined && msg.tcpPort !== null) handleTcpRequest(ws, msg.tcpPort, sessions);
+            else handleTunnelRequest(ws, msg.requestedSubdomain, sessions);
         } else if (msg.type === 'DATA' && typeof msg.sessionId === 'string') {
             const socket = sessions.get(msg.sessionId);
             if (socket && typeof msg.payload === 'string') {
@@ -203,14 +209,48 @@ function handleTunnelRequest(ws, requestedSubdomain, sessions) {
     });
 }
 
+// Raw TCP tunnel on the exact port the client asked for. Same owner probe
+// as subdomains: a reconnecting client reclaims its port from its own
+// half-open ws; a live owner keeps it and the claimant is rejected.
+function handleTcpRequest(ws, tcpPort, sessions) {
+    if (!TCP_PORT_RANGE_START || !TCP_PORT_RANGE_END) {
+        rejectAndClose(ws, 'TCP tunnels are disabled on this server');
+        return;
+    }
+    if (!Number.isInteger(tcpPort) || tcpPort < TCP_PORT_RANGE_START || tcpPort > TCP_PORT_RANGE_END) {
+        rejectAndClose(ws, `TCP port must be ${TCP_PORT_RANGE_START}-${TCP_PORT_RANGE_END}`);
+        return;
+    }
+    if (ws.tunnelRequested) return;
+    ws.tunnelRequested = true;
+
+    const owner = clientTunnels.get(tcpPort)?.ws;
+    if (!owner) {
+        bindTunnel(ws, null, sessions, tcpPort, true);
+        return;
+    }
+    probeOwner(owner, (alive) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (alive) {
+            rejectAndClose(ws, `TCP port ${tcpPort} is in use by another client`);
+            return;
+        }
+        console.log(`Owner of tcp port ${tcpPort} missed probe, reaping it`);
+        try { owner.terminate(); } catch (e) {}
+        cleanupTunnels(owner);
+        bindTunnel(ws, null, sessions, tcpPort, true);
+    });
+}
+
 // Reserves the first free port >= fromPort plus the subdomain
 // synchronously (so concurrent requests can't double-book), then
 // listens. EADDRINUSE (a foreign process on that port) moves on to the
 // next port instead of failing every client that lands on it.
-function bindTunnel(ws, subdomain, sessions, fromPort) {
+// tcp: bind exactly fromPort on 0.0.0.0, no subdomain, no Caddy route.
+function bindTunnel(ws, subdomain, sessions, fromPort, tcp = false) {
     let port = fromPort;
-    while (port <= PORT_RANGE_END && clientTunnels.has(port)) port++;
-    if (port > PORT_RANGE_END) {
+    while (!tcp && port <= PORT_RANGE_END && clientTunnels.has(port)) port++;
+    if (!tcp && port > PORT_RANGE_END) {
         rejectAndClose(ws, 'No public ports available');
         return;
     }
@@ -248,8 +288,8 @@ function bindTunnel(ws, subdomain, sessions, fromPort) {
         });
     });
 
-    clientTunnels.set(port, { ws, publicServer, subdomain, publicPort: port });
-    subdomainMap.set(subdomain, port);
+    clientTunnels.set(port, { ws, publicServer, subdomain, publicPort: port, tcp });
+    if (!tcp) subdomainMap.set(subdomain, port);
 
     publicServer.on('error', (err) => {
         if (publicServer.listening) {
@@ -260,6 +300,11 @@ function bindTunnel(ws, subdomain, sessions, fromPort) {
         // ws may have closed and been cleaned up meanwhile).
         if (clientTunnels.get(port)?.publicServer !== publicServer) return;
         clientTunnels.delete(port);
+        if (tcp) {
+            console.error(`TCP port ${port} bind failed:`, err.message);
+            rejectAndClose(ws, `TCP port ${port} could not be bound (${err.code || err.message})`);
+            return;
+        }
         subdomainMap.delete(subdomain);
         if (err.code === 'EADDRINUSE') {
             console.error(`Port ${port} in use by another process, trying next`);
@@ -270,22 +315,23 @@ function bindTunnel(ws, subdomain, sessions, fromPort) {
         rejectAndClose(ws, 'Failed to bind public port');
     });
 
-    // Bound to loopback only: Caddy is the sole entry point (TLS, host
-    // routing). The firewall is a second layer, not the only one.
-    publicServer.listen(port, '127.0.0.1', () => {
+    // Subdomain tunnels bind loopback only: Caddy is the sole entry point
+    // (TLS, host routing). TCP tunnels are public by design — the firewall
+    // (TCP range open in UFW) and the app's own auth guard them.
+    publicServer.listen(port, tcp ? '0.0.0.0' : '127.0.0.1', () => {
         // ws closed during the async bind: cleanupTunnels already dropped
         // the reservation, so just release the port.
         if (clientTunnels.get(port)?.publicServer !== publicServer) {
             publicServer.close();
             return;
         }
-        syncCaddy();
+        if (!tcp) syncCaddy();
         safeSend(ws, {
             type: 'TUNNEL_ASSIGNED',
             publicPort: port,
             subdomain,
-            fullUrl: `${HTTPS_ENABLED ? 'https' : 'http'}://${subdomain}.${BASE_DOMAIN}`
+            fullUrl: tcp ? `tcp://${BASE_DOMAIN}:${port}` : `${HTTPS_ENABLED ? 'https' : 'http'}://${subdomain}.${BASE_DOMAIN}`
         });
-        console.log(`Client assigned port ${port} and subdomain ${subdomain}.`);
+        console.log(tcp ? `Client assigned public tcp port ${port}.` : `Client assigned port ${port} and subdomain ${subdomain}.`);
     });
 }

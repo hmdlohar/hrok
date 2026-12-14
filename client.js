@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 const net = require('net');
+const http = require('http');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const { spawnSync } = require('child_process');
@@ -37,6 +39,22 @@ function parseLocalTarget(raw) {
     return { host: m[1] || '127.0.0.1', port };
 }
 const LOCAL_TARGET = parseLocalTarget(flag('local'));
+
+// --tcp=PORT: ask for that exact public TCP port on the server (no
+// subdomain, no Caddy) instead of a subdomain. Server allows its
+// TCP_PORT_RANGE_START..END only.
+const TCP_PORT = flag('tcp') === null ? null : Number(flag('tcp'));
+if (TCP_PORT !== null && (!Number.isInteger(TCP_PORT) || TCP_PORT <= 0 || TCP_PORT > 65535)) {
+    console.error(`Invalid --tcp port '${flag('tcp')}'.`);
+    process.exit(1);
+}
+// --proxy=USER:PASS: run a built-in HTTP proxy (CONNECT + plain http) and
+// tunnel to it instead of --local. Auth is mandatory: never an open proxy.
+const PROXY_AUTH = flag('proxy');
+if (PROXY_AUTH !== null && !/^[^:]+:.+$/.test(PROXY_AUTH)) {
+    console.error('--proxy needs USER:PASS (e.g. --proxy=robot:secret).');
+    process.exit(1);
+}
 
 // ponytail: fixed backoff 1s doubling to 30s cap + <1s jitter.
 // Env-tunable if ops ever needs it.
@@ -164,7 +182,7 @@ function handleMessage(data) {
         if (!REQUESTED_SUBDOMAIN && typeof msg.subdomain === 'string') claimedSubdomain = msg.subdomain;
         console.log(`\x1b[32mTunnel established!\x1b[0m`);
         console.log(`Public URL: ${msg.fullUrl}`);
-        console.log(`Local target: ${LOCAL_TARGET.host}:${LOCAL_TARGET.port}`);
+        console.log(PROXY_AUTH !== null ? 'Local target: built-in HTTP proxy' : `Local target: ${LOCAL_TARGET.host}:${LOCAL_TARGET.port}`);
     } else if (msg.type === 'NEW_CONNECTION') {
         const { sessionId } = msg;
         if (typeof sessionId !== 'string' || activeConnections.has(sessionId)) return;
@@ -232,10 +250,9 @@ function connect() {
         reconnectAttempt = 0;
         lastSeen = Date.now();
         console.log('Connected to signaling server');
-        safeSend({
-            type: 'REQUEST_TUNNEL',
-            requestedSubdomain: claimedSubdomain
-        });
+        safeSend(TCP_PORT !== null
+            ? { type: 'REQUEST_TUNNEL', tcpPort: TCP_PORT }
+            : { type: 'REQUEST_TUNNEL', requestedSubdomain: claimedSubdomain });
     });
 
     // ws auto-replies pong to the server's ping; these events just
@@ -278,14 +295,89 @@ function shutdown(signal) {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
+// ---------------- Built-in proxy (--proxy=USER:PASS) ----------------
+// Plain forward proxy on a random loopback port; the tunnel dials it like
+// any --local app, so reconnect/heartbeat/dial retry all apply unchanged.
+// https sites go through CONNECT (bytes stay end-to-end TLS; the proxy only
+// sees host:port). Plain http is relayed request by request.
+// ponytail: Basic auth crosses robot -> VPS in clear (standard for HTTP
+// proxies). Upgrade path: TLS on the public side if that leg is untrusted.
+// Caveat: an authed user can also reach this machine's own LAN/localhost.
+function startProxy(cb) {
+    const expected = Buffer.from('Basic ' + Buffer.from(PROXY_AUTH).toString('base64'));
+    const authed = (req) => {
+        const got = Buffer.from(String(req.headers['proxy-authorization'] || ''));
+        return got.length === expected.length && crypto.timingSafeEqual(got, expected);
+    };
+    const DENY = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="hrok"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n';
+
+    const server = http.createServer((req, res) => {
+        if (!authed(req)) {
+            res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="hrok"' });
+            res.end();
+            return;
+        }
+        let url;
+        try { url = new URL(req.url); } catch (e) {}
+        if (!url || url.protocol !== 'http:') {
+            res.writeHead(400);
+            res.end('hrok proxy: absolute http:// URL or CONNECT only');
+            return;
+        }
+        const headers = { ...req.headers };
+        delete headers['proxy-authorization'];
+        delete headers['proxy-connection'];
+        const upstream = http.request({
+            host: url.hostname, port: url.port || 80, method: req.method,
+            path: url.pathname + url.search, headers
+        }, (up) => {
+            res.writeHead(up.statusCode, up.headers);
+            up.pipe(res);
+        });
+        upstream.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+        });
+        req.pipe(upstream);
+    });
+
+    server.on('connect', (req, sock, head) => {
+        sock.on('error', () => {});
+        if (!authed(req)) { sock.end(DENY); return; }
+        const m = String(req.url).match(/^\[?([^\]]*?)\]?:(\d+)$/);
+        if (!m) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return; }
+        let established = false;
+        const upstream = net.connect(Number(m[2]), m[1], () => {
+            established = true;
+            sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (head && head.length) upstream.write(head);
+            upstream.pipe(sock);
+            sock.pipe(upstream);
+        });
+        upstream.on('error', () => {
+            if (established) sock.destroy();
+            else sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+        });
+        sock.on('close', () => upstream.destroy());
+        upstream.on('close', () => sock.destroy());
+    });
+    server.on('clientError', (err, sock) => sock.destroy());
+
+    server.listen(0, '127.0.0.1', () => {
+        LOCAL_TARGET.host = '127.0.0.1';
+        LOCAL_TARGET.port = server.address().port;
+        cb();
+    });
+}
+
 // ---------------- OS service (--startup / --remove) ----------------
 // The service command line is hrok itself plus the tunnel flags, so all the
 // reconnect/heartbeat logic above is the service's logic too. One backend
 // per OS, all native: Windows SCM via WinSW, Linux systemd, macOS launchd.
 const SERVICE_ARGS = args.filter(a => !['--startup', '--remove', '--user'].includes(a));
 const SUBDOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
-const SERVICE_ID = REQUESTED_SUBDOMAIN && SUBDOMAIN_RE.test(REQUESTED_SUBDOMAIN)
-    ? `hrok-${REQUESTED_SUBDOMAIN}` : 'hrok';
+const SERVICE_ID = TCP_PORT !== null ? `hrok-tcp${TCP_PORT}`
+    : REQUESTED_SUBDOMAIN && SUBDOMAIN_RE.test(REQUESTED_SUBDOMAIN) ? `hrok-${REQUESTED_SUBDOMAIN}` : 'hrok';
 // How to run hrok again: the pkg exe is self-contained; under npm it's
 // node + this script (realpath: the npm bin is a symlink/shim).
 const SELF = process.pkg ? [process.execPath] : [process.execPath, fs.realpathSync(process.argv[1])];
@@ -537,6 +629,8 @@ if (STARTUP || REMOVE) {
         console.error('--startup/--remove need systemd (Linux), launchd (macOS) or Windows. Run hrok under pm2 or your init system instead.');
         process.exit(1);
     }
+} else if (PROXY_AUTH !== null) {
+    startProxy(connect);
 } else {
     connect();
 }

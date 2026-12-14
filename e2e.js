@@ -8,11 +8,12 @@ const path = require('path');
 const { spawn } = require('child_process');
 const WebSocket = require('ws');
 
-const SIG = 18081, START = 19000, END = 19009;
+const SIG = 18081, START = 19000, END = 19009, TCP = 19100;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hrok-e2e-'));
 const snippet = path.join(dir, 'hrok-tunnels.caddy');
 const env = {
     ...process.env, SIGNALING_PORT: SIG, PORT_RANGE_START: START, PORT_RANGE_END: END,
+    TCP_PORT_RANGE_START: TCP, TCP_PORT_RANGE_END: TCP + 9,
     BASE_DOMAIN: 'e2e.test', CADDYFILE_PATH: path.join(dir, 'Caddyfile'), CADDY_RELOAD_COMMAND: 'true'
 };
 const procs = [];
@@ -36,7 +37,7 @@ function raw(requestedSubdomain, opts = {}) {
         const msgs = [];
         ws.on('open', () => {
             ws.send('not json');
-            ws.send(JSON.stringify({ type: 'REQUEST_TUNNEL', requestedSubdomain }));
+            ws.send(JSON.stringify(opts.tcpPort ? { type: 'REQUEST_TUNNEL', tcpPort: opts.tcpPort } : { type: 'REQUEST_TUNNEL', requestedSubdomain }));
             if (opts.twice) ws.send(JSON.stringify({ type: 'REQUEST_TUNNEL', requestedSubdomain: 'second' }));
         });
         ws.on('message', (d) => { msgs.push(JSON.parse(d)); if (msgs.length === 1) resolve({ ws, msg: msgs[0], msgs }); });
@@ -52,6 +53,25 @@ function echoThrough(port, text) {
         s.on('error', reject);
     });
 }
+
+// Raw proxy exchange: send `req`, then (after a 200) `after`; resolve with everything received.
+function proxyTalk(port, req, after) {
+    return new Promise((resolve, reject) => {
+        let got = '';
+        const s = net.connect(port, '127.0.0.1', () => s.write(req));
+        s.on('data', (d) => {
+            got += d.toString();
+            if (after && got.includes(' 200 ') && !got.includes(after)) { s.write(after); after = null; return; }
+            if (!after || !got.includes(' 200 ')) { resolve(got); s.destroy(); }
+        });
+        s.on('close', () => resolve(got));
+        s.on('error', reject);
+    });
+}
+const canConnect = (port, host = '127.0.0.1') => new Promise((res) => {
+    const s = net.connect(port, host, () => { s.destroy(); res(true); });
+    s.on('error', () => res(false));
+});
 
 (async () => {
     // A foreign process on START: tunnels must skip it, not fail.
@@ -102,7 +122,40 @@ function echoThrough(port, text) {
     await until(() => !read().includes('t1.'), 't1 route removed');
     console.log('ok  disconnect removes route');
 
-    squatter.close(); echo.close();
+    // Raw TCP tunnel + built-in proxy (--tcp, --proxy).
+    const AUTH = 'Proxy-Authorization: Basic ' + Buffer.from('robot:s3cret').toString('base64') + '\r\n';
+    const web = require('http').createServer((q, r) => r.end('via-proxy')).listen(0, '127.0.0.1');
+    await new Promise(r => web.once('listening', r));
+    const proxy = run('client.js', [`--server=ws://127.0.0.1:${SIG}`, `--tcp=${TCP}`, '--proxy=robot:s3cret']);
+    let up = false;
+    await until(() => { canConnect(TCP).then(v => { up = v; }); return up; }, 'tcp tunnel up');
+    assert.ok(!read().includes(`:${TCP}`), 'tcp tunnel never reaches Caddy');
+    if (lan) {
+        assert.ok(await canConnect(TCP, lan.address), 'tcp tunnel listens publicly');
+    }
+    const ep = echo.address().port;
+    const conn = await proxyTalk(TCP, `CONNECT 127.0.0.1:${ep} HTTP/1.1\r\nHost: 127.0.0.1:${ep}\r\n${AUTH}\r\n`, 'ping');
+    assert.match(conn, /^HTTP\/1\.1 200 /, 'CONNECT established');
+    assert.ok(conn.endsWith('ping'), 'bytes echo through CONNECT');
+    const noAuth = await proxyTalk(TCP, `CONNECT 127.0.0.1:${ep} HTTP/1.1\r\nHost: 127.0.0.1:${ep}\r\n\r\n`);
+    assert.match(noAuth, /^HTTP\/1\.1 407 /, 'CONNECT without auth rejected');
+    const wp = web.address().port;
+    const get = await proxyTalk(TCP, `GET http://127.0.0.1:${wp}/ HTTP/1.1\r\nHost: 127.0.0.1:${wp}\r\nConnection: close\r\n${AUTH}\r\n`);
+    assert.match(get, /^HTTP\/1\.1 200 [\s\S]*via-proxy/, 'plain http through proxy');
+    console.log('ok  tcp tunnel public + proxy CONNECT/http + 407 without auth');
+
+    const outOfRange = await raw(null, { tcpPort: TCP + 10 });
+    assert.strictEqual(outOfRange.msg.type, 'ERROR', 'tcp port outside range rejected');
+    const taken = await raw(null, { tcpPort: TCP });
+    assert.strictEqual(taken.msg.type, 'ERROR', 'live owner keeps tcp port');
+    console.log('ok  tcp port range enforced, live owner kept');
+
+    proxy.kill();
+    let down = false;
+    await until(() => { canConnect(TCP).then(v => { down = !v; }); return down; }, 'tcp port released');
+    console.log('ok  disconnect releases tcp port');
+
+    squatter.close(); echo.close(); web.close();
     console.log('all passed');
 })().catch((e) => { console.error('FAIL', e.message); process.exitCode = 1; })
     .finally(() => { procs.forEach(p => p.kill()); fs.rmSync(dir, { recursive: true, force: true }); setTimeout(() => process.exit(), 100); });

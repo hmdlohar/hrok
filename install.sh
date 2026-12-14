@@ -25,3 +25,4 @@ case ":$PATH:" in
 esac
 echo "Run:      hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp"
 echo "Service:  hrok --startup --user --server=... --local=3000 --subdomain=myapp"
+echo "Proxy:    hrok --server=... --tcp=10000 --proxy=USER:PASS   (this machine's IP as an HTTP proxy)"
