@@ -305,8 +305,12 @@ The signaling port also answers plain HTTP (one `http.createServer`;
 
 - **`GET /`** — `home.html` (read once at startup, static, public): install
   one-liners and connect / `--startup` / `--remove` commands built from
-  the page's own host (`wss://` on https) plus subdomain/port inputs, each
-  with a Copy button. Publicly the token is the `<YOUR_TOKEN>` placeholder;
+  the page's own host (`wss://` on https) plus the form inputs, each with
+  a Copy button. Three modes: web app (`--subdomain` + `--local`), raw TCP
+  (`--tcp` + `--local`) and HTTP proxy (`--tcp` + `--proxy`, plus the
+  proxy URL and a `curl -x` test). Inputs are stripped to safe characters
+  so a copied command can't carry shell metacharacters. The page doesn't
+  know `TCP_PORT_RANGE`; it only says the port must be inside it. Publicly the token is the `<YOUR_TOKEN>` placeholder;
   the page never contains a real token.
 - **Admin login** — the page asks for `ADMIN_TOKEN` (separate from client
   tokens), keeps it in `sessionStorage`, and polls `GET /api/status` with

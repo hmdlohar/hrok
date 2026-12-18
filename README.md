@@ -47,6 +47,17 @@ hrok --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 | `--tcp=` | — | Raw public TCP port on the server instead of a subdomain (no Caddy). Server must allow it in `TCP_PORT_RANGE_START/END` |
 | `--proxy=` | — | `USER:PASS`. Run a built-in HTTP proxy (CONNECT + http) and tunnel to it instead of `--local` |
 
+### Raw TCP port (SSH, databases, …)
+
+```bash
+hrok --server=wss://<your-domain> --token=<token> --tcp=10001 --local=22
+# -> <your-domain>:10001, e.g. ssh -p 10001 user@<your-domain>
+hrok --remove --tcp=10001   # if installed with --startup (service hrok-tcp10001)
+```
+
+No TLS, no auth added — the app must protect itself. The port must be in
+the server's `TCP_PORT_RANGE_START/END` and open in its firewall.
+
 ### Use this machine's IP as a proxy
 
 ```bash

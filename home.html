@@ -77,9 +77,18 @@
   <div id="install"></div>
 
   <h2>2. Connect</h2>
+  <div class="row" id="modes">
+    <label><input type="radio" name="mode" value="web" checked> Web app (subdomain)</label>
+    <label><input type="radio" name="mode" value="tcp"> Raw TCP port</label>
+    <label><input type="radio" name="mode" value="proxy"> HTTP proxy (this machine's IP)</label>
+  </div>
+  <p id="modeHelp" class="mute"></p>
   <div class="row">
-    <label>Subdomain <input id="sub" value="myapp" size="14" spellcheck="false"></label>
-    <label>Local port <input id="port" value="3000" size="14" spellcheck="false"></label>
+    <label data-for="web">Subdomain <input id="sub" value="myapp" size="14" spellcheck="false"></label>
+    <label data-for="tcp proxy">Public TCP port <input id="tcpPort" value="10000" size="7" spellcheck="false"></label>
+    <label data-for="web tcp">Local port <input id="port" value="3000" size="14" spellcheck="false"></label>
+    <label data-for="proxy">Proxy user <input id="pUser" value="robot" size="10" spellcheck="false"></label>
+    <label data-for="proxy">Proxy password <input id="pPass" value="&lt;SECRET&gt;" size="14" spellcheck="false"></label>
     <span id="tokenCtl" hidden><span class="mute">Token <code id="tokenHint"></code></span> <button id="shuffle" title="Use another token">🔀</button></span>
   </div>
   <div id="connect"></div>
@@ -135,21 +144,43 @@ const INSTALL = [
 ];
 INSTALL.forEach(([l, t]) => $('install').appendChild(cmdBox(l, t)));
 
+const HELP = {
+  web: 'HTTP(S) app on a subdomain of this server, with automatic HTTPS.',
+  tcp: 'Any TCP service (SSH, database, game server…) on a public port of this server. No TLS or auth is added: the app must protect itself. The port must be inside the server\'s TCP_PORT_RANGE and open in its firewall.',
+  proxy: 'Turns this machine into an HTTP/HTTPS proxy reachable on a public port of this server, so others can browse with this machine\'s IP. Needs TCP_PORT_RANGE on the server, like raw TCP.',
+};
+// Shell-safe enough for copy-paste: strip quotes/spaces/metacharacters.
+const clean = (v, re, dflt) => v.trim().replace(re, '') || dflt;
+
 function renderConnect() {
-  const sub = $('sub').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'myapp';
-  const port = $('port').value.trim().replace(/[^0-9a-zA-Z.:\-\[\]]/g, '') || '3000';
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  document.querySelectorAll('[data-for]').forEach(el => { el.hidden = !el.dataset.for.split(' ').includes(mode); });
+  $('modeHelp').textContent = HELP[mode];
+  const sub = clean($('sub').value.toLowerCase(), /[^a-z0-9-]/g, 'myapp');
+  const port = clean($('port').value, /[^0-9a-zA-Z.:\-\[\]]/g, '3000');
+  const tcp = clean($('tcpPort').value, /[^0-9]/g, '10000');
+  const user = clean($('pUser').value, /[^A-Za-z0-9._~-]/g, 'robot');
+  const pass = clean($('pPass').value, /[^A-Za-z0-9._~<>-]/g, '<SECRET>');
   const tok = tokens.length ? tokens[tokenIdx] : '<YOUR_TOKEN>';
-  const base = `--server=${SERVER} --token=${tok} --local=${port} --subdomain=${sub}`;
+  const srv = `--server=${SERVER} --token=${tok}`;
+  const host = location.hostname;
+  let args, id, use;
+  if (mode === 'web') { args = `--local=${port} --subdomain=${sub}`; id = `--subdomain=${sub}`; use = `${location.protocol}//${sub}.${host}`; }
+  if (mode === 'tcp') { args = `--tcp=${tcp} --local=${port}`; id = `--tcp=${tcp}`; use = `${host}:${tcp}`; }
+  if (mode === 'proxy') { args = `--tcp=${tcp} --proxy=${user}:${pass}`; id = `--tcp=${tcp}`; use = `http://${user}:${pass}@${host}:${tcp}`; }
   const c = $('connect'); c.textContent = '';
-  c.appendChild(cmdBox('Run now', `hrok ${base}`));
-  c.appendChild(cmdBox('Install as a service (runs at startup)', `hrok --startup ${base}`));
-  c.appendChild(cmdBox('Remove the service', `hrok --remove --subdomain=${sub}`));
+  c.appendChild(cmdBox('Run now', `hrok ${srv} ${args}`));
+  c.appendChild(cmdBox('Install as a service (runs at startup; Linux/macOS without sudo: add --user)', `hrok --startup ${srv} ${args}`));
+  c.appendChild(cmdBox('Remove the service', `hrok --remove ${id}`));
+  c.appendChild(cmdBox(mode === 'proxy' ? 'Proxy URL for browsers/robots' : 'Then reach it at', use));
+  if (mode === 'proxy') c.appendChild(cmdBox('Test: should print this machine\'s public IP', `curl -x ${use} https://api.ipify.org`));
   $('tokenNote').hidden = tokens.length > 0;
   $('tokenCtl').hidden = tokens.length === 0;
   $('shuffle').hidden = tokens.length < 2;
   $('tokenHint').textContent = tokens.length ? `${tokenIdx + 1} of ${tokens.length}` : '';
 }
-$('sub').oninput = $('port').oninput = renderConnect;
+['sub', 'port', 'tcpPort', 'pUser', 'pPass'].forEach(id => { $(id).oninput = renderConnect; });
+document.querySelectorAll('input[name=mode]').forEach(r => { r.onchange = renderConnect; });
 $('shuffle').onclick = () => { tokenIdx = (tokenIdx + 1) % tokens.length; renderConnect(); };
 
 function ago(ts, now) {
