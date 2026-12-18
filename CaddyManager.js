@@ -19,6 +19,21 @@ class CaddyManager {
         // file keeps `import`ing it, so existing sites are never touched.
         // ponytail: fixed name next to the Caddyfile; configurable if ops needs it.
         this.snippetName = options.snippetName || 'hrok-tunnels.caddy';
+        // Optional site proxying the (loopback) home page + signaling ws:
+        // Caddy adds TLS. Full hostname, validated by server.js.
+        this.signalingHost = options.signalingHost || '';
+        this.signalingPort = options.signalingPort;
+    }
+
+    // Caddy force-closes proxied websockets when a reload unloads the old
+    // config, and every tunnel change reloads: without the delay each
+    // connect/disconnect would drop every client's signaling ws (and every
+    // tunneled app's websockets) -> reconnect storm. Streams older than
+    // the delay are closed at that point and the clients reconnect.
+    // ponytail: fixed 24h; needs Caddy >= 2.7.
+    site(host, upstream) {
+        const protocol = this.httpsEnabled ? 'https://' : 'http://';
+        return `${protocol}${host} {\n    reverse_proxy ${upstream} {\n        stream_close_delay 24h\n    }\n}\n\n`;
     }
 
     snippetPath() {
@@ -28,11 +43,11 @@ class CaddyManager {
     updateCaddyfile(tunnels) {
         let config = '# Managed by hrok — do not hand-edit. Regenerated on every tunnel change.\n\n';
 
+        if (this.signalingHost) {
+            config += this.site(this.signalingHost, `127.0.0.1:${this.signalingPort}`);
+        }
         for (const [subdomain, port] of tunnels) {
-            const protocol = this.httpsEnabled ? 'https://' : 'http://';
-            const host = `${protocol}${subdomain}.${this.baseDomain}`;
-
-            config += `${host} {\n    reverse_proxy localhost:${port}\n}\n\n`;
+            config += this.site(`${subdomain}.${this.baseDomain}`, `localhost:${port}`);
         }
 
         const snippet = this.snippetPath();

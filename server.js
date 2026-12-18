@@ -1,4 +1,8 @@
 const net = require('net');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 const CaddyManager = require('./CaddyManager');
 require('dotenv').config();
@@ -26,13 +30,53 @@ const HTTPS_ENABLED = process.env.HTTPS_ENABLED === 'true';
 // Prevents Caddyfile injection via crafted subdomain.
 const SUBDOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
+// Shared secrets, comma-separated: one for everyone or one per machine
+// (revoke = delete it here + restart). Required: never an open server.
+const AUTH_TOKENS = (process.env.AUTH_TOKENS || '').split(',').map(t => t.trim()).filter(Boolean);
+if (!AUTH_TOKENS.length) {
+    console.error('AUTH_TOKENS is not set: refusing to start an open tunnel server (see SETUP.md §3).');
+    process.exit(1);
+}
+// Separate secret for the status page's admin view. Unset = admin off.
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
+// Caddy serves the home page + signaling ws on this host (wss when
+// HTTPS_ENABLED), e.g. the bare BASE_DOMAIN. Every label is checked with
+// the subdomain regex: this string reaches the Caddy snippet.
+const SIGNALING_HOST = (process.env.SIGNALING_HOST || '').toLowerCase();
+if (SIGNALING_HOST && !SIGNALING_HOST.split('.').every(l => SUBDOMAIN_RE.test(l))) {
+    console.error(`SIGNALING_HOST '${SIGNALING_HOST}' is not a valid hostname.`);
+    process.exit(1);
+}
+// A host one label under BASE_DOMAIN would collide with a tunnel of that
+// name (two Caddy sites, one hostname -> failed reload): reserve it.
+const RESERVED_SUBDOMAIN = SIGNALING_HOST.endsWith(`.${BASE_DOMAIN}`) ? SIGNALING_HOST.slice(0, -BASE_DOMAIN.length - 1) : '';
+
+function bearerMatches(req, tokens) {
+    const m = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+    if (!m) return false;
+    const got = Buffer.from(m[1]);
+    return tokens.some(t => {
+        const b = Buffer.from(t);
+        return t && b.length === got.length && crypto.timingSafeEqual(b, got);
+    });
+}
+
 // Above this many queued ws bytes, pause the TCP socket feeding it.
 const WS_HIGH_WATER = 1024 * 1024;
 // How long a subdomain's current owner gets to answer a ping before a
 // new claimant takes the name over (see probeOwner).
 const PROBE_TIMEOUT = 3000;
 
-const wss = new WebSocket.Server({ port: SIGNALING_PORT });
+// One loopback port, two jobs: plain GETs get the status page/API,
+// upgrades get the tunnel ws. Caddy (TLS) is the sole way in.
+const HOME_HTML = fs.readFileSync(path.join(__dirname, 'home.html'));
+const httpServer = http.createServer(handleHttp);
+// Bearer token on the upgrade request; a miss is a 401 before any ws exists.
+const wss = new WebSocket.Server({
+    server: httpServer,
+    verifyClient: ({ req }) => bearerMatches(req, AUTH_TOKENS)
+});
+httpServer.listen(SIGNALING_PORT, '127.0.0.1');
 wss.on('error', (err) => {
     console.error('Signaling server error:', err.message);
 });
@@ -52,12 +96,73 @@ if (typeof hbTimer.unref === 'function') hbTimer.unref();
 wss.on('close', () => clearInterval(hbTimer));
 const clientTunnels = new Map(); // Maps publicPort -> { ws, publicServer, subdomain }
 const subdomainMap = new Map(); // Maps subdomain -> publicPort
+// Every tunnel assigned since this process started, for the status page's
+// "disconnected" rows. key ('sub' or 'tcp:PORT') -> { url, tcp, ip, since, lastSeen }.
+// ponytail: memory only, lost on restart, capped at SEEN_MAX (oldest dropped).
+const seen = new Map();
+const SEEN_MAX = 500;
+
+function tunnelUrl(info) {
+    return info.tcp ? `tcp://${BASE_DOMAIN}:${info.publicPort}` : `${HTTPS_ENABLED ? 'https' : 'http'}://${info.subdomain}.${BASE_DOMAIN}`;
+}
+
+const SECURITY_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+};
+
+function handleHttp(req, res) {
+    const url = (req.url || '/').split('?')[0];
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, SECURITY_HEADERS);
+        return res.end();
+    }
+    if (url === '/') {
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+        return res.end(HOME_HTML);
+    }
+    if (url === '/api/status') {
+        const json = (code, obj) => {
+            res.writeHead(code, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify(obj));
+        };
+        if (!ADMIN_TOKEN) return json(404, { error: 'Admin is disabled on this server (ADMIN_TOKEN not set).' });
+        if (!bearerMatches(req, [ADMIN_TOKEN])) return json(401, { error: 'Invalid admin token.' });
+        return json(200, status());
+    }
+    res.writeHead(404, SECURITY_HEADERS);
+    res.end();
+}
+
+function status() {
+    const live = new Map();
+    for (const [, info] of clientTunnels) {
+        if (!info.publicServer.listening) continue;
+        const name = info.tcp ? `tcp:${info.publicPort}` : info.subdomain;
+        live.set(name, {
+            name, url: tunnelUrl(info), tcp: info.tcp, ip: info.ws.clientIp, since: info.since,
+            sessions: info.sessions.size, connected: true
+        });
+    }
+    const tunnels = [...live.values()];
+    for (const [key, s] of seen) {
+        if (!live.has(key)) tunnels.push({ ...s, sessions: 0, connected: false });
+    }
+    // Client tokens go to the admin only, for the copy-command box.
+    return { now: Date.now(), clients: wss.clients.size, tokens: AUTH_TOKENS, tunnels };
+}
 
 const caddy = new CaddyManager({
     baseDomain: BASE_DOMAIN,
     httpsEnabled: HTTPS_ENABLED,
-    caddyfilePath: process.env.CADDYFILE_PATH
+    caddyfilePath: process.env.CADDYFILE_PATH,
+    signalingHost: SIGNALING_HOST,
+    signalingPort: SIGNALING_PORT
 });
+// Startup write: the signaling route must exist before any tunnel does,
+// and a crashed previous run's stale routes get dropped.
+syncCaddy();
 
 function safeSend(ws, obj, cb) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -88,6 +193,8 @@ function cleanupTunnels(ws) {
     for (const [port, info] of clientTunnels) {
         if (info.ws === ws) {
             console.log(`Client on port ${port} (${info.tcp ? 'tcp' : info.subdomain}) disconnected`);
+            const s = seen.get(info.tcp ? `tcp:${port}` : info.subdomain);
+            if (s && s.since === info.since) s.lastSeen = Date.now();
             try { info.publicServer.close(); } catch (e) {}
             clientTunnels.delete(port);
             if (info.tcp) continue;
@@ -98,7 +205,9 @@ function cleanupTunnels(ws) {
     if (changed) syncCaddy();
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+    // Caddy sets X-Forwarded-For; only Caddy can reach this loopback port.
+    ws.clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
     // sessionId -> public-side socket. Single map per ws, routed by ONE
@@ -151,13 +260,15 @@ function randomName() {
     return Math.random().toString(36).substring(2, 8);
 }
 
+const taken = (name) => subdomainMap.has(name) || name === RESERVED_SUBDOMAIN;
+
 function pickSubdomain(name) {
     name = name || randomName();
-    if (subdomainMap.has(name)) {
+    if (taken(name)) {
         const suffix = Math.random().toString(36).substring(2, 4);
         name = `${name.slice(0, 63 - suffix.length - 1)}-${suffix}`;
     }
-    while (subdomainMap.has(name)) name = randomName();
+    while (taken(name)) name = randomName();
     return name;
 }
 
@@ -288,7 +399,8 @@ function bindTunnel(ws, subdomain, sessions, fromPort, tcp = false) {
         });
     });
 
-    clientTunnels.set(port, { ws, publicServer, subdomain, publicPort: port, tcp });
+    const info = { ws, publicServer, subdomain, publicPort: port, tcp, sessions, since: Date.now() };
+    clientTunnels.set(port, info);
     if (!tcp) subdomainMap.set(subdomain, port);
 
     publicServer.on('error', (err) => {
@@ -326,11 +438,15 @@ function bindTunnel(ws, subdomain, sessions, fromPort, tcp = false) {
             return;
         }
         if (!tcp) syncCaddy();
+        const key = tcp ? `tcp:${port}` : subdomain;
+        seen.delete(key); // re-insert = newest last, so the cap drops the oldest
+        seen.set(key, { name: key, url: tunnelUrl(info), tcp, ip: ws.clientIp, since: info.since, lastSeen: null });
+        if (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value);
         safeSend(ws, {
             type: 'TUNNEL_ASSIGNED',
             publicPort: port,
             subdomain,
-            fullUrl: tcp ? `tcp://${BASE_DOMAIN}:${port}` : `${HTTPS_ENABLED ? 'https' : 'http'}://${subdomain}.${BASE_DOMAIN}`
+            fullUrl: tunnelUrl(info)
         });
         console.log(tcp ? `Client assigned public tcp port ${port}.` : `Client assigned port ${port} and subdomain ${subdomain}.`);
     });

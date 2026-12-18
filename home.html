@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hrok</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --mute:#666; --line:#ddd; --card:#f6f6f6; --acc:#0a66c2; --err:#b3261e; --ok:#1b7f3b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#121212; --fg:#e8e8e8; --mute:#999; --line:#333; --card:#1d1d1d; --acc:#5aa9ff; --err:#ff8a80; --ok:#6fd38f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  h1 { margin:0; font-size:24px; }
+  h2 { font-size:17px; margin:28px 0 8px; }
+  p.mute, .mute { color: var(--mute); }
+  button { font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:6px; padding:5px 12px; }
+  button:hover:not(:disabled) { border-color: var(--acc); }
+  button:disabled { opacity:.6; cursor:progress; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  input { font:inherit; padding:5px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  .cmd { display:flex; align-items:flex-start; gap:8px; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:8px 8px 8px 12px; margin:6px 0; }
+  .cmd code { flex:1; font:13px/1.5 ui-monospace, monospace; white-space:pre-wrap; word-break:break-all; padding-top:3px; }
+  .cmd .label { font-size:12px; color:var(--mute); display:block; }
+  .copy { flex:none; min-width:84px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:8px 0; }
+  .row label { display:flex; gap:6px; align-items:center; }
+  .msg { min-height:1.5em; margin:6px 0; }
+  .msg.err { color: var(--err); }
+  .banner { background:var(--err); color:#fff; padding:6px 12px; border-radius:6px; margin:8px 0; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:10px 16px; min-width:120px; }
+  .stat b { display:block; font-size:22px; }
+  table { width:100%; border-collapse:collapse; margin-top:8px; font-size:14px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:500; }
+  td a { color: var(--acc); }
+  .spin { display:inline-block; width:12px; height:12px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:s .7s linear infinite; vertical-align:-1px; margin-right:6px; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  [hidden] { display:none !important; }
+  dialog { border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); padding:20px; max-width:360px; width:90%; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>hrok</h1>
+    <div>
+      <span id="who" class="mute" hidden>Admin</span>
+      <button id="loginBtn">Admin login</button>
+      <button id="logoutBtn" hidden>Log out</button>
+    </div>
+  </header>
+  <p class="mute">Expose a local port on a public subdomain of this server.</p>
+  <div id="flash" class="msg"></div>
+
+  <section id="admin" hidden>
+    <h2>Tunnels</h2>
+    <div id="lost" class="banner" hidden></div>
+    <div class="stats">
+      <div class="stat"><b id="nClients">–</b>clients connected</div>
+      <div class="stat"><b id="nLive">–</b>tunnels online</div>
+      <div class="stat"><b id="nOff">–</b>disconnected</div>
+      <div class="stat"><b id="nSess">–</b>open connections</div>
+    </div>
+    <table>
+      <thead><tr><th></th><th>Name</th><th>URL</th><th>Client IP</th><th>Since</th><th>Conns</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="6" class="mute"><span class="spin"></span>Loading…</td></tr></tbody>
+    </table>
+    <p class="mute">Disconnected = seen since the server last restarted.</p>
+  </section>
+
+  <h2>1. Install the client</h2>
+  <div id="install"></div>
+
+  <h2>2. Connect</h2>
+  <div class="row">
+    <label>Subdomain <input id="sub" value="myapp" size="14" spellcheck="false"></label>
+    <label>Local port <input id="port" value="3000" size="14" spellcheck="false"></label>
+    <span id="tokenCtl" hidden><span class="mute">Token <code id="tokenHint"></code></span> <button id="shuffle" title="Use another token">🔀</button></span>
+  </div>
+  <div id="connect"></div>
+  <p id="tokenNote" class="mute">Replace <code>&lt;YOUR_TOKEN&gt;</code> with a token from your server admin.</p>
+</main>
+
+<dialog id="dlg">
+  <form id="loginForm" method="dialog">
+    <h2 style="margin-top:0">Admin login</h2>
+    <input id="adminTok" type="password" placeholder="Admin token" autocomplete="current-password" style="width:100%">
+    <div id="loginMsg" class="msg err"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="cancel">Cancel</button>
+      <button type="submit" id="submit" class="primary">Log in</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const SERVER = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+let adminToken = sessionStorage.getItem('hrokAdmin') || '';
+let tokens = [], tokenIdx = 0, timer = null;
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise((ok, fail) => {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy') ? ok() : fail(new Error('copy refused')); } catch (e) { fail(e); }
+    ta.remove();
+  });
+}
+
+function cmdBox(label, text) {
+  const box = document.createElement('div'); box.className = 'cmd';
+  const code = document.createElement('code');
+  const l = document.createElement('span'); l.className = 'label'; l.textContent = label;
+  code.appendChild(l); code.appendChild(document.createTextNode(text));
+  const b = document.createElement('button'); b.className = 'copy'; b.textContent = 'Copy';
+  b.onclick = () => copyText(text).then(
+    () => { b.textContent = 'Copied ✓'; setTimeout(() => b.textContent = 'Copy', 1500); },
+    () => { b.textContent = 'Copy failed'; setTimeout(() => b.textContent = 'Copy', 2000); });
+  box.append(code, b);
+  return box;
+}
+
+const INSTALL = [
+  ['Linux (x64), no sudo', 'curl -fsSL https://raw.githubusercontent.com/hmdlohar/hrok/main/install.sh | sh'],
+  ['Windows (PowerShell), no admin', 'irm https://raw.githubusercontent.com/hmdlohar/hrok/main/install.ps1 | iex'],
+  ['Any OS with Node 20+ (incl. macOS)', 'npm i -g @hmdlohar/hrok'],
+];
+INSTALL.forEach(([l, t]) => $('install').appendChild(cmdBox(l, t)));
+
+function renderConnect() {
+  const sub = $('sub').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'myapp';
+  const port = $('port').value.trim().replace(/[^0-9a-zA-Z.:\-\[\]]/g, '') || '3000';
+  const tok = tokens.length ? tokens[tokenIdx] : '<YOUR_TOKEN>';
+  const base = `--server=${SERVER} --token=${tok} --local=${port} --subdomain=${sub}`;
+  const c = $('connect'); c.textContent = '';
+  c.appendChild(cmdBox('Run now', `hrok ${base}`));
+  c.appendChild(cmdBox('Install as a service (runs at startup)', `hrok --startup ${base}`));
+  c.appendChild(cmdBox('Remove the service', `hrok --remove --subdomain=${sub}`));
+  $('tokenNote').hidden = tokens.length > 0;
+  $('tokenCtl').hidden = tokens.length === 0;
+  $('shuffle').hidden = tokens.length < 2;
+  $('tokenHint').textContent = tokens.length ? `${tokenIdx + 1} of ${tokens.length}` : '';
+}
+$('sub').oninput = $('port').oninput = renderConnect;
+$('shuffle').onclick = () => { tokenIdx = (tokenIdx + 1) % tokens.length; renderConnect(); };
+
+function ago(ts, now) {
+  if (!ts) return '';
+  const s = Math.max(0, Math.round((now - ts) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+
+async function fetchStatus() {
+  const r = await fetch('/api/status', { headers: { Authorization: 'Bearer ' + adminToken }, cache: 'no-store' });
+  let body = null; try { body = await r.json(); } catch (e) {}
+  if (!r.ok) { const e = new Error((body && body.error) || `HTTP ${r.status}`); e.status = r.status; throw e; }
+  return body;
+}
+
+function renderStatus(d) {
+  if (!tokens.length && d.tokens.length) { tokens = d.tokens; tokenIdx = Math.floor(Math.random() * tokens.length); renderConnect(); }
+  else if (tokens.join() !== d.tokens.join()) { tokens = d.tokens; tokenIdx = Math.min(tokenIdx, tokens.length - 1); renderConnect(); }
+  const live = d.tunnels.filter(t => t.connected), off = d.tunnels.filter(t => !t.connected);
+  $('nClients').textContent = d.clients;
+  $('nLive').textContent = live.length;
+  $('nOff').textContent = off.length;
+  $('nSess').textContent = live.reduce((n, t) => n + t.sessions, 0);
+  const rows = $('rows'); rows.textContent = '';
+  if (!d.tunnels.length) {
+    const tr = rows.insertRow(), td = tr.insertCell(); td.colSpan = 6; td.className = 'mute';
+    td.textContent = 'No tunnels yet. Connect one with the command below.';
+    return;
+  }
+  for (const t of [...live, ...off]) {
+    const tr = rows.insertRow();
+    tr.insertCell().textContent = t.connected ? '🟢' : '⚪';
+    tr.insertCell().textContent = t.name;
+    const u = tr.insertCell();
+    if (t.tcp) u.textContent = t.url;
+    else { const a = document.createElement('a'); a.href = t.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = t.url; u.appendChild(a); }
+    tr.insertCell().textContent = t.ip || '';
+    tr.insertCell().textContent = t.connected ? 'up ' + ago(t.since, d.now) : 'down ' + ago(t.lastSeen, d.now);
+    tr.insertCell().textContent = t.connected ? t.sessions : '';
+  }
+}
+
+async function refresh() {
+  try {
+    renderStatus(await fetchStatus());
+    $('lost').hidden = true;
+  } catch (e) {
+    if (e.status === 401 || e.status === 404) { logout(e.message); return; }
+    $('lost').textContent = 'Connection lost, retrying… (' + e.message + ')';
+    $('lost').hidden = false;
+  }
+}
+
+function showAdmin(on) {
+  $('admin').hidden = !on; $('who').hidden = !on; $('logoutBtn').hidden = !on; $('loginBtn').hidden = on;
+}
+
+function logout(reason) {
+  clearInterval(timer); timer = null;
+  adminToken = ''; sessionStorage.removeItem('hrokAdmin');
+  tokens = []; tokenIdx = 0;
+  showAdmin(false); renderConnect();
+  $('flash').className = reason ? 'msg err' : 'msg';
+  $('flash').textContent = reason ? 'Logged out: ' + reason : 'Logged out.';
+}
+
+function startAdmin(d) {
+  showAdmin(true); $('flash').textContent = '';
+  renderStatus(d);
+  clearInterval(timer); timer = setInterval(refresh, 5000);
+}
+
+$('loginBtn').onclick = () => { $('loginMsg').textContent = ''; $('adminTok').value = ''; $('dlg').showModal(); $('adminTok').focus(); };
+$('cancel').onclick = () => $('dlg').close();
+$('logoutBtn').onclick = () => logout('');
+$('loginForm').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const tok = $('adminTok').value.trim();
+  if (!tok) { $('loginMsg').textContent = 'Enter the admin token.'; return; }
+  const btn = $('submit');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Checking…';
+  $('loginMsg').textContent = '';
+  adminToken = tok;
+  try {
+    const d = await fetchStatus();
+    sessionStorage.setItem('hrokAdmin', tok);
+    $('dlg').close();
+    startAdmin(d);
+  } catch (e) {
+    adminToken = '';
+    $('loginMsg').textContent = e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Log in';
+  }
+};
+
+renderConnect();
+if (adminToken) {
+  $('flash').innerHTML = '<span class="spin"></span>Restoring admin session…';
+  fetchStatus().then(startAdmin, (e) => e.status ? logout(e.message) : ($('flash').className = 'msg err', $('flash').textContent = 'Could not reach the server: ' + e.message));
+}
+</script>
+</body>
+</html>

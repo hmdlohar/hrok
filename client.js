@@ -23,6 +23,12 @@ const USER_MODE = args.includes('--user');
 // Default must match server's SIGNALING_PORT (8081), not Caddy's 8080.
 const SERVER_URL = flag('server') || 'ws://localhost:8081';
 const REQUESTED_SUBDOMAIN = flag('subdomain');
+// Sent as a Bearer header on the ws upgrade; the server answers 401
+// without a valid one (AUTH_TOKENS).
+const TOKEN = flag('token');
+if (TOKEN && /^ws:\/\//i.test(SERVER_URL) && !/^ws:\/\/(localhost|127\.|\[::1\])/i.test(SERVER_URL)) {
+    console.warn('Warning: --token is sent in clear over ws://. Use wss://.');
+}
 // No --subdomain: remember the random one the server handed out and ask
 // for it again on reconnect, so the public URL (and its TLS cert) stays
 // stable across network blips. With --subdomain we always re-ask for the
@@ -244,7 +250,7 @@ function connect() {
     }, 15000);
     if (typeof watchdog.unref === 'function') watchdog.unref();
 
-    ws = new WebSocket(SERVER_URL);
+    ws = new WebSocket(SERVER_URL, TOKEN ? { headers: { Authorization: `Bearer ${TOKEN}` } } : {});
 
     ws.on('open', () => {
         reconnectAttempt = 0;
@@ -274,6 +280,13 @@ function connect() {
     });
 
     ws.on('error', (err) => {
+        // A rejected token never gets better by retrying: fatal, like ERROR.
+        // ws 8 reports a non-101 handshake as this exact message, then 'close'.
+        if (/Unexpected server response: 401/.test(err.message)) {
+            fatalError = 'unauthorized';
+            console.error(`Server rejected the token (401): ${TOKEN ? 'check --token=' : 'pass --token='}.`);
+            return;
+        }
         console.error(`Signaling connection error: ${err.message}`);
     });
 }
@@ -375,6 +388,8 @@ function startProxy(cb) {
 // reconnect/heartbeat logic above is the service's logic too. One backend
 // per OS, all native: Windows SCM via WinSW, Linux systemd, macOS launchd.
 const SERVICE_ARGS = args.filter(a => !['--startup', '--remove', '--user'].includes(a));
+// For log lines only: secrets stay out of the console/scrollback.
+const SHOWN_ARGS = SERVICE_ARGS.map(a => a.replace(/^(--(?:token|proxy)=).*/, '$1***')).join(' ');
 const SUBDOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const SERVICE_ID = TCP_PORT !== null ? `hrok-tcp${TCP_PORT}`
     : REQUESTED_SUBDOMAIN && SUBDOMAIN_RE.test(REQUESTED_SUBDOMAIN) ? `hrok-${REQUESTED_SUBDOMAIN}` : 'hrok';
@@ -461,7 +476,7 @@ function manageWindows() {
             winsw('uninstall');
         }
     }
-    console.log(`Installing service '${SERVICE_ID}': hrok ${SERVICE_ARGS.join(' ')}`);
+    console.log(`Installing service '${SERVICE_ID}': hrok ${SHOWN_ARGS}`);
 
     fs.mkdirSync(daemonDir, { recursive: true });
     const winswSrc = require.resolve('node-windows/bin/winsw/winsw.exe');
@@ -556,7 +571,7 @@ function manageUnix() {
         process.exit(0);
     }
 
-    console.log(`${installed ? 'Updating' : 'Installing'} ${USER_MODE ? 'user ' : ''}service '${SERVICE_ID}': hrok ${SERVICE_ARGS.join(' ')}`);
+    console.log(`${installed ? 'Updating' : 'Installing'} ${USER_MODE ? 'user ' : ''}service '${SERVICE_ID}': hrok ${SHOWN_ARGS}`);
     fs.mkdirSync(path.dirname(UNIT_PATH), { recursive: true });
     fs.writeFileSync(UNIT_PATH, MAC ? launchdPlist() : systemdUnit());
     let running;

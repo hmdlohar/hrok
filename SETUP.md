@@ -17,6 +17,14 @@ A  *.<domain> -> <VPS_IP>
 
 Get the IP with `hostname -I | awk '{print $1}'`.
 
+Plus one record for the domain itself — clients dial it and it serves
+the home page with copy-paste commands (`SIGNALING_HOST` in §3). The
+wildcard does NOT cover the bare name:
+
+```
+A  <domain>   -> <VPS_IP>
+```
+
 ## 1. Node.js 20
 
 Skip if `node -v` is already v18+.
@@ -43,6 +51,7 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
   | sudo tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
 sudo apt-get update
 sudo apt-get install -y caddy
+caddy version   # must be >= v2.7 (hrok's snippet uses stream_close_delay)
 ```
 
 Enable + start the service. **On a fresh VPS this blanks
@@ -70,8 +79,9 @@ What you must do manually, once:
    serves `app.example.com`. Add the wildcard DNS:
    `A *.tun.example.com -> <VPS_IP>`.
 2. Make sure that domain isn't already claimed by an existing site block
-   (Caddy routes by hostname — first match wins, duplicates warn).
-3. Use that domain as `BASE_DOMAIN` in §3 below. On first tunnel the
+   (Caddy routes by hostname — first match wins, duplicates warn). Same
+   for the home/signaling host `SIGNALING_HOST` (usually `BASE_DOMAIN` itself).
+3. Use that domain as `BASE_DOMAIN` in §3 below. On startup the
    server appends `import /etc/caddy/hrok-tunnels.caddy` to your
    Caddyfile and reloads — verify with
    `caddy fmt --overwrite /etc/caddy/Caddyfile && systemctl reload caddy`
@@ -91,11 +101,26 @@ cd /opt/hrok
 npm install
 ```
 
+Generate one client token per machine (or one shared by all — your call;
+the server just accepts any token in the list):
+
+```bash
+openssl rand -hex 32   # repeat per token
+```
+
 Write `.env` (production values — note `HTTPS_ENABLED=true` so Caddy
-provisions ACME certs on :443):
+provisions ACME certs on :443; `chmod 600 .env`, it holds the tokens):
 
 ```
 SIGNALING_PORT=8081
+# Home page + clients at https/wss://<your-domain> (Caddy -> 127.0.0.1:8081).
+SIGNALING_HOST=<your-domain>
+# Required, comma-separated. Server refuses to start without it.
+# Revoke a machine: delete its token, pm2 restart hrok.
+AUTH_TOKENS=<laptop-token>,<robot-token>
+# Admin login on the home page (shows tunnels + client tokens). Another
+# `openssl rand -hex 32`. Leave unset to disable the admin view.
+ADMIN_TOKEN=<admin-token>
 PORT_RANGE_START=9000
 PORT_RANGE_END=9100
 BASE_DOMAIN=<your-domain>
@@ -116,15 +141,15 @@ sudo ufw allow OpenSSH   # or: sudo ufw allow 22/tcp
 sudo ufw --force enable
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
-sudo ufw allow 8081/tcp  # signaling; clients dial this
 sudo ufw allow 10000:10049/tcp  # only if TCP_PORT_RANGE is set (raw TCP tunnels)
 ```
 
 Cloud VPS? Open the same ports in the provider's firewall/security group.
 
-`9000-9100` stays localhost-only (Caddy dials it). The server binds those
-ports to `127.0.0.1`, so they're unreachable from outside even without
-UFW — don't open them anyway.
+Signaling (`8081`) and `9000-9100` stay localhost-only (Caddy dials
+them). The server binds them to `127.0.0.1`, so they're unreachable
+from outside even without UFW — don't open them. Upgrading an older
+install that had opened 8081: `sudo ufw delete allow 8081/tcp`.
 
 ## 5. Run the server under pm2
 
@@ -141,16 +166,19 @@ pm2 startup systemd -u root --hp /root  # prints a command — run it
 pm2 status          # hrok should be online
 pm2 logs hrok       # watch for "Client assigned port ..."
 systemctl is-active caddy
+ss -ltnp | grep 8081   # must show 127.0.0.1:8081, not 0.0.0.0
+head -5 /etc/caddy/hrok-tunnels.caddy   # signaling site for <your-domain> first
+curl -s https://<your-domain>/ | grep -c 'Admin login'   # home page up -> 1
 ```
 
 From your laptop:
 
 ```bash
-node client.js --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+node client.js --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 # visit https://myapp.<your-domain>
 
 # raw TCP tunnel + built-in proxy (needs TCP_PORT_RANGE):
-node client.js --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+node client.js --server=wss://<your-domain> --token=<token> --tcp=10000 --proxy=robot:<secret>
 curl -x http://robot:<secret>@<VPS_IP>:10000 https://api.ipify.org   # prints the client machine's IP
 ```
 
@@ -183,13 +211,13 @@ service picks it up on its next restart (`sc stop` + `sc start`).
 Run a tunnel from any prompt (same flags as the node client):
 
 ```powershell
-.\hrok.exe --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+.\hrok.exe --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 ```
 
 Start with the machine / survive crashes as a Windows service:
 
 ```powershell
-.\hrok.exe --startup --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+.\hrok.exe --startup --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 # one UAC prompt; service 'hrok-myapp' installs and starts.
 # logs: <exe dir>\daemon\hrok-myapp.out.log / .err.log
 
@@ -199,7 +227,7 @@ Start with the machine / survive crashes as a Windows service:
 Use this Windows machine's IP as a proxy (server needs `TCP_PORT_RANGE`, §3):
 
 ```powershell
-.\hrok.exe --startup --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+.\hrok.exe --startup --server=wss://<your-domain> --token=<token> --tcp=10000 --proxy=robot:<secret>
 # service 'hrok-tcp10000'; proxy URL: http://robot:<secret>@<VPS_IP>:10000
 .\hrok.exe --remove --tcp=10000
 ```
@@ -209,7 +237,8 @@ Notes for support:
 - Service name is `hrok-<subdomain>` (`hrok` if no subdomain). Re-running
   `--startup` with different flags reinstalls with the new flags.
 - If the service flaps, the cause is in `daemon\hrok-<sub>.err.log` —
-  usually a rejected subdomain or an unreachable `--server`.
+  usually a rejected subdomain, a rejected token (`401`) or an
+  unreachable `--server`.
 - Keep the exe where it was first run: the service points at that path
   (`sc qc hrok-myapp` shows it). Moving the exe requires `--startup` again.
 - **Upgrading the exe** (no reinstall — the service runs whatever exe
@@ -223,7 +252,8 @@ Notes for support:
   ```
   The wire protocol is stable, so old clients keep working against a
   newer server — upgrading clients is optional unless release notes say
-  otherwise.
+  otherwise. Exception: servers with auth need clients that know
+  `--token` (see Maintenance → Migrating to auth + wss).
 
 ## 8. npm clients (Windows / Linux / macOS, Node ≥20)
 
@@ -234,14 +264,14 @@ End users:
 
 ```bash
 npm i -g @hmdlohar/hrok
-hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+hrok --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 npx @hmdlohar/hrok --local=3000 ...   # one-off, no install (not with --startup)
 ```
 
 Start with the machine — same verbs on every OS:
 
 ```bash
-hrok --startup --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+hrok --startup --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 hrok --remove --subdomain=myapp
 ```
 
@@ -251,7 +281,7 @@ sudo itself, passing absolute paths.
 No sudo at all? Add `--user` (Linux/macOS) for a per-user service:
 
 ```bash
-hrok --startup --user --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+hrok --startup --user --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 hrok --remove --user --subdomain=myapp
 # Linux logs: journalctl --user-unit hrok-myapp -f
 # macOS logs: ~/Library/Logs/hrok-myapp.log
@@ -284,6 +314,21 @@ Linux `--user` also runs at boot if linger is on (hrok tries
   `127.0.0.1` only.
 - Change domain/port range: edit `.env`, then `pm2 restart hrok`.
 - Logs: `pm2 logs hrok`. Status: `pm2 status`.
+- Rotate/revoke a token: edit `AUTH_TOKENS` in `.env`, `pm2 restart hrok`.
+  Clients with a removed token exit with a 401 error (services
+  restart-loop until re-installed with `--startup ... --token=<new>`).
+- **Migrating to auth + wss** (servers set up before tokens existed):
+  upgrade Caddy to ≥ 2.7; add `AUTH_TOKENS` + `SIGNALING_HOST` to
+  `.env`; `git pull && npm install && pm2 restart hrok`;
+  `sudo ufw delete allow 8081/tcp`. Every client must then be upgraded
+  (older ones have no `--token`) and re-run with
+  `--server=wss://<your-domain> --token=<token>` (`--startup` again
+  for services). Old `ws://<VPS_IP>:8081` clients can no longer connect.
+- **Had `SIGNALING_SUBDOMAIN=hrok`?** It's gone (ignored now): set
+  `SIGNALING_HOST=hrok.<your-domain>` to keep existing clients working,
+  or `SIGNALING_HOST=<your-domain>` + the `A <domain>` record (§0) and
+  re-run clients with `--server=wss://<your-domain>`. Add `ADMIN_TOKEN`
+  for the admin view. `pm2 restart hrok`.
 - Caddy routes live in `/etc/caddy/hrok-tunnels.caddy` (auto-imported
   from your Caddyfile) — never hand-edit that snippet while hrok runs.
   Your own site blocks are untouched.

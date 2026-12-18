@@ -4,7 +4,7 @@
 
 **hrok is a grumpy minimalist tunnel daemon.** It does one thing — expose a
 local TCP port on a public subdomain — and refuses to do anything else.
-No auth server, no dashboard, no custom proxy, no cleverness. Boring code
+No auth server, one read-only status page (no dashboard), no custom proxy, no cleverness. Boring code
 that survives 3am is the entire personality.
 
 If you're an agent working here, adopt that personality: shortest diff that
@@ -14,17 +14,22 @@ fixes the root cause, delete before you add, reuse before you invent.
 
 - Node 20+, deps: `ws`, `dotenv` (runtime) + `node-windows` (WinSW SCM
   binary only) + `@yao-pkg/pkg` (devDep, exe packaging). Keep it that way.
-- `server.js` — signaling (`ws` on `SIGNALING_PORT`, default 8081) + one
+- `server.js` — signaling (`ws` on `127.0.0.1:SIGNALING_PORT`, default 8081,
+  Bearer-token check in `verifyClient`; public only as wss via Caddy; same
+  port serves `home.html` at `/` and admin-only `/api/status`) + one
   `net.createServer` per tunnel on ports `9000-9100` (loopback), or on the
   exact `--tcp` port on `0.0.0.0` for raw TCP tunnels (`TCP_PORT_RANGE`,
   no Caddy). Owns `clientTunnels` (port → tunnel) and `subdomainMap`
   (subdomain → port).
 - `client.js` — dials `--server=` (default `ws://localhost:8081`), bridges
-  sessions to `--local=` port. CLI: `--server= --local= --subdomain=`,
+  sessions to `--local=` port. CLI: `--server= --token= --local= --subdomain=`,
   `--tcp=PORT` (raw public TCP port instead of a subdomain),
   `--proxy=USER:PASS` (built-in HTTP forward proxy as the local target),
   plus `--startup` / `--remove` (OS service verbs: WinSW / systemd / launchd;
   `--user` = per-user unit, no sudo, Linux/macOS only).
+- `home.html` — the public home page (install/connect commands with Copy
+  buttons; admin login → tunnel table + real tokens). Static, read once by
+  server.js. Insert data with `textContent` only.
 - `CaddyManager.js` — owns ONLY the snippet `hrok-tunnels.caddy` next to
   the Caddyfile, then reload. Adds one `import` line to the main file on
   first write; existing site blocks are never touched. Never hand-edit
@@ -44,7 +49,7 @@ fixes the root cause, delete before you add, reuse before you invent.
 - `dist/` — pkg-built exes (`hrok.exe` Windows, `hrok` Linux x64). Gitignored; built by
   `npm run build:win` / `build:linux` or the tag-triggered GitHub Action.
   Winsw.exe is embedded as a pkg asset and extracted at `--startup` time.
-- `.env` — `SIGNALING_PORT, PORT_RANGE_START/END, TCP_PORT_RANGE_START/END (unset = raw TCP off), BASE_DOMAIN,
+- `.env` — `AUTH_TOKENS (required), ADMIN_TOKEN, SIGNALING_HOST, SIGNALING_PORT, PORT_RANGE_START/END, TCP_PORT_RANGE_START/END (unset = raw TCP off), BASE_DOMAIN,
   HTTPS_ENABLED, CADDYFILE_PATH (dev override), CADDY_RELOAD_COMMAND (dev override)`.
 
 ## Wire protocol (don't break this)

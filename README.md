@@ -5,7 +5,7 @@ one Node server on your VPS behind Caddy (automatic HTTPS), one client
 on your machine. Nothing else.
 
 ```
-browser ─▶ https://myapp.example.com ─▶ Caddy ─▶ hrok server ══ws══▶ hrok client ─▶ localhost:3000
+browser ─▶ https://myapp.example.com ─▶ Caddy ─▶ hrok server ══wss══▶ hrok client ─▶ localhost:3000
 ```
 
 ## Install the client
@@ -34,13 +34,14 @@ Re-running an installer upgrades in place.
 ## Use
 
 ```bash
-hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+hrok --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 # -> https://myapp.<your-domain>
 ```
 
 | Flag | Default | |
 |---|---|---|
 | `--server=` | `ws://localhost:8081` | your hrok server |
+| `--token=` | — | Auth token from the server's `AUTH_TOKENS` (wrong/missing → exits with a 401 error) |
 | `--local=` | `127.0.0.1:3000` | `PORT` or `HOST:PORT` to expose |
 | `--subdomain=` | random | `a-z0-9-`, max 63 chars |
 | `--tcp=` | — | Raw public TCP port on the server instead of a subdomain (no Caddy). Server must allow it in `TCP_PORT_RANGE_START/END` |
@@ -49,7 +50,7 @@ hrok --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
 ### Use this machine's IP as a proxy
 
 ```bash
-hrok --server=ws://<VPS_IP>:8081 --tcp=10000 --proxy=robot:<secret>
+hrok --server=wss://<your-domain> --token=<token> --tcp=10000 --proxy=robot:<secret>
 # robot/browser proxy: http://robot:<secret>@<VPS_IP>:10000
 ```
 
@@ -61,7 +62,7 @@ The client reconnects on its own and keeps its subdomain across blips.
 ## Run at startup
 
 ```bash
-hrok --startup --server=ws://<VPS_IP>:8081 --local=3000 --subdomain=myapp
+hrok --startup --server=wss://<your-domain> --token=<token> --local=3000 --subdomain=myapp
 hrok --remove --subdomain=myapp
 ```
 
@@ -76,8 +77,10 @@ Same flags again with `--startup` replaces the service. Details and logs:
 
 ## Run the server
 
-One VPS with a wildcard DNS record (`*.example.com`), Node 20, Caddy and
-pm2. Step-by-step: [SETUP.md](SETUP.md). How it works:
+One VPS with DNS for `example.com` and `*.example.com`, Node 20, Caddy and
+pm2. `https://example.com` then shows a home page with copy-paste install
+and connect commands; log in there with `ADMIN_TOKEN` to see connected
+tunnels and get commands with a real token filled in. Step-by-step: [SETUP.md](SETUP.md). How it works:
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Develop

@@ -17,6 +17,15 @@ public request
 Return path is the reverse. One client WebSocket multiplexes N public
 TCP sessions via `sessionId`.
 
+The client's WebSocket itself also goes through Caddy (TLS), never
+straight to the server:
+
+```
+hrok client --token=T
+  -> wss://<SIGNALING_HOST> (Caddy :443, TLS)
+  -> 127.0.0.1:<SIGNALING_PORT> (server.js, checks Bearer T -> 101 or 401)
+```
+
 Raw TCP tunnels (`--tcp=PORT`) skip Caddy: the server binds that exact
 port on `0.0.0.0` and pipes bytes straight down the same ws. This exists
 for protocols an HTTP router can't carry — mainly a forward proxy, whose
@@ -29,8 +38,9 @@ robot -> VPS:10000 (0.0.0.0, no Caddy) ══ws══▶ hrok client --proxy -> 
 
 ## Components
 
-- **`server.js`** — `ws` signaling server on `SIGNALING_PORT` (default
-  8081) + one `net.createServer` per tunnel on `PORT_RANGE_START..END`
+- **`server.js`** — `ws` signaling server on `127.0.0.1:SIGNALING_PORT`
+  (default 8081; reached only through Caddy, see Auth & transport) + one
+  `net.createServer` per tunnel on `PORT_RANGE_START..END`
   (default 9000-9100, i.e. max 101 tunnels), bound to `127.0.0.1` only —
   Caddy is the sole public entry point. Owns two maps:
   `clientTunnels` (port → `{ ws, publicServer, subdomain, publicPort }`)
@@ -46,7 +56,10 @@ robot -> VPS:10000 (0.0.0.0, no Caddy) ══ws══▶ hrok client --proxy -> 
   (`--startup` on Windows/Linux/macOS — see Service & distribution).
 - **`CaddyManager.js`** — owns ONLY the snippet file next to the
   Caddyfile (`hrok-tunnels.caddy`), regenerating it from `clientTunnels`
-  on every assign/disconnect (`.bak` kept). On first write it appends a
+  on server start and every assign/disconnect (`.bak` kept). The snippet
+  holds the signaling/home site (if `SIGNALING_HOST` is set) plus one
+  site per tunnel, each `reverse_proxy` with `stream_close_delay 24h`
+  (see Auth & transport). On first write it appends a
   single `import <snippet>` line to the main Caddyfile if missing — your
   existing site blocks are never rewritten or deleted, so hrok coexists
   with a Caddy that's already serving something. Then reloads: explicit
@@ -79,7 +92,7 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
 | both | `CLOSE_CONNECTION` | `sessionId` | Peer closed, free the session |
 | S→C | `ERROR` | `message` | Rejected tunnel (`Invalid subdomain`, `No public ports available`, `Failed to bind public port`) — server closes the ws ~50ms later so the frame flushes; the client treats it as fatal |
 
- CLI: `node client.js --server=ws://IP:8081 --local=3000 --subdomain=myapp`.
+ CLI: `node client.js --server=wss://<domain> --token=T --local=3000 --subdomain=myapp`.
  `requestedSubdomain` empty → server assigns a random 6-char one.
  Only the first `REQUEST_TUNNEL` per connection counts; repeats are
  ignored (one tunnel per ws, so one socket can't drain the port pool).
@@ -87,6 +100,50 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
  `--local` accepts `PORT` or `HOST:PORT` (default `127.0.0.1:3000`,
  invalid → that default). Extra verbs: `--startup` / `--remove`
  (see Service & distribution).
+
+ ## Auth & transport (wss + tokens)
+
+ - **Tokens:** `AUTH_TOKENS` is a comma-separated list of shared secrets.
+   One token for everyone or one per machine — the server only checks
+   "is it in the list". Per machine lets you revoke one (delete it,
+   `pm2 restart hrok`) without re-keying the rest. Unset/empty → the
+   server exits 1 at startup: there is no open mode.
+ - **Where it's checked:** the client sends `Authorization: Bearer <T>`
+   on the WebSocket upgrade (`--token=`). The server's `verifyClient`
+   compares it against every listed token with `timingSafeEqual` and
+   answers **HTTP 401** before a ws exists — unauthenticated peers never
+   reach the message handler, so the wire protocol is unchanged.
+ - **Client on 401:** fatal like `ERROR` (exit 1, "Server rejected the
+   token") — retrying a bad token is pointless. A service restart-loops
+   every 30s with that line in its log until the token is fixed.
+   `--token` over plain `ws://` to a non-loopback host prints a warning.
+ - **wss via Caddy:** the signaling server binds `127.0.0.1` only. With
+   `SIGNALING_HOST=<BASE_DOMAIN>` (or any hostname pointing at the VPS),
+   `CaddyManager` writes a site
+   `https://<SIGNALING_HOST> { reverse_proxy 127.0.0.1:<SIGNALING_PORT> }`
+   into the snippet at server start; Caddy terminates TLS (ACME cert like
+   any tunnel) and passes the WebSocket upgrade + `Authorization` header
+   through. If the host is exactly one label under `BASE_DOMAIN`
+   (e.g. `hrok.<BASE_DOMAIN>`), that label is reserved: a tunnel asking
+   for it gets a `-xx` suffix (two sites on one hostname would fail the
+   Caddy reload). Every label is checked with the subdomain regex (it
+   reaches the snippet). Unset → no signaling site; only same-host
+   clients can connect (dev).
+ - **`stream_close_delay 24h` (why it exists):** Caddy force-closes
+   proxied WebSockets (code 1001) when a reload unloads the old config,
+   and hrok reloads on every tunnel change. Without the delay, any client
+   connecting or leaving drops every other client's signaling ws, their
+   reconnects reload again → endless reconnect storm (reproduced against
+   Caddy 2.11). The delay keeps old streams alive; ones still open 24h
+   after a reload are closed and those clients reconnect. Same setting on
+   tunnel sites, so tunneled apps' own WebSockets also survive reloads.
+   Needs Caddy ≥ 2.7.
+ - **Caveats:** a token holder can claim any free subdomain and take
+   over a *dead* owner's name (tokens aren't bound to subdomains; upgrade
+   path: `token:subdomain` pairs in `AUTH_TOKENS`). With `--startup` the
+   token is stored in the service definition (systemd unit / plist /
+   WinSW XML), readable by local users — same as `--proxy`. Service
+   install logs mask `--token=`/`--proxy=` values.
 
  ## Heartbeat & reconnect (service readiness)
 
@@ -239,6 +296,40 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
 - **Garbage frames are ignored.** `JSON.parse` is wrapped; non-objects
   and unknown shapes return early. Neither side crashes on `'not json'`.
 
+
+## Home page & status (`/`, `/api/status`)
+
+The signaling port also answers plain HTTP (one `http.createServer`;
+`ws` takes the upgrades via `{ server }`), so Caddy's single site for
+`SIGNALING_HOST` serves both.
+
+- **`GET /`** — `home.html` (read once at startup, static, public): install
+  one-liners and connect / `--startup` / `--remove` commands built from
+  the page's own host (`wss://` on https) plus subdomain/port inputs, each
+  with a Copy button. Publicly the token is the `<YOUR_TOKEN>` placeholder;
+  the page never contains a real token.
+- **Admin login** — the page asks for `ADMIN_TOKEN` (separate from client
+  tokens), keeps it in `sessionStorage`, and polls `GET /api/status` with
+  `Authorization: Bearer <ADMIN_TOKEN>` every 5s. 401 → logged out with a
+  message; `ADMIN_TOKEN` unset → 404 (admin off).
+- **`/api/status`** returns `{ now, clients, tokens, tunnels[] }`:
+  `clients` = open signaling ws count; `tokens` = `AUTH_TOKENS` (so the
+  copy commands can fill a real one: random pick, 🔀 cycles); each tunnel
+  `{ name, url, tcp, ip, since, lastSeen, sessions, connected }`. `ip` is
+  the first `X-Forwarded-For` entry of the upgrade request (Caddy sets it;
+  only Caddy reaches the loopback port), else the socket address.
+- **"Disconnected" rows** come from `seen`, an in-memory map of every
+  tunnel name assigned since the server started (updated in `bindTunnel`'s
+  listen callback, `lastSeen` stamped in `cleanupTunnels`). ponytail: lost
+  on restart, capped at 500 (oldest dropped); upgrade path = persist to a
+  JSON file if restarts make it useless.
+- **Headers:** `nosniff`, `no-referrer`, CSP `default-src 'none'` with
+  inline script/style only and `connect-src 'self'`,
+  `frame-ancestors 'none'`; `/api/status` is `no-store`. All data is put
+  into the page with `textContent`. Anything else → 404, non-GET → 405.
+- **Caveats:** `ADMIN_TOKEN` reveals every client token — treat it as
+  the root secret. Login has no rate limit (a 32-byte hex token makes
+  guessing moot; use `openssl rand -hex 32`).
 ## Validation & collisions
 
 - Subdomains must match `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`, enforced
@@ -249,7 +340,9 @@ so raw TCP bytes must be encoded; ~33% overhead, accepted deliberately).
   the same client reconnecting before the 30-60s heartbeat reaped it):
   it's terminated and the name handed over. Pong → owner is live, the
   claimant gets a `-xx` suffix (truncated to 63 chars), then random
-  names until free. No auth means a live owner is never displaced.
+  names until free. A live owner is never displaced. The
+  `SIGNALING_HOST` label (if it sits one level under `BASE_DOMAIN`)
+  counts as permanently taken.
 - Port and subdomain are reserved synchronously (`bindTunnel`), then
   the server listens; `TUNNEL_ASSIGNED` and the snippet sync happen
   only in the `listen` callback. `EADDRINUSE` (a foreign process inside
@@ -289,7 +382,10 @@ IP instead of a datacenter or shared residential pool).
 
 | Var | Default | Notes |
 |---|---|---|
-| `SIGNALING_PORT` | `8081` | Client `--server=` must match. Non-integer port vars → exit 1 at startup |
+| `SIGNALING_PORT` | `8081` | Loopback only; Caddy proxies to it. Non-integer port vars → exit 1 at startup |
+| `AUTH_TOKENS` | — (**required**) | Comma-separated client tokens (`--token=`). Unset/empty → exit 1 |
+| `SIGNALING_HOST` | unset | Full hostname for the home page + signaling ws, e.g. `tunnel.example.com` (= `BASE_DOMAIN`) → clients use `wss://tunnel.example.com`. Unset = no Caddy site (dev only) |
+| `ADMIN_TOKEN` | unset | Admin login on the home page (`/api/status`). Separate from `AUTH_TOKENS`. Unset = admin view off (404) |
 | `PORT_RANGE_START/END` | `9000/9100` | Inclusive; raise for >101 tunnels |
 | `TCP_PORT_RANGE_START/END` | unset (off) | Ports clients may claim with `--tcp`, bound on `0.0.0.0`. Must not overlap `PORT_RANGE`. Open the same range in UFW |
 | `BASE_DOMAIN` | `local.test` | `SETUP.md` writes the real domain |
@@ -302,7 +398,9 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
 
 ## Lifecycle
 
-1. Client connects → `REQUEST_TUNNEL` → server binds a port, maps the
+0. Server starts → writes the snippet (signaling site, no tunnels —
+   also clears a crashed previous run's routes) and reloads Caddy.
+1. Client connects (Bearer token checked, else 401) → `REQUEST_TUNNEL` → server binds a port, maps the
    subdomain, writes the snippet, kicks off an async reload, replies
    `TUNNEL_ASSIGNED` (the route goes live once the reload completes,
    typically well under a second later).
@@ -318,9 +416,9 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
 
 ## Caveats & deliberate non-features
 
-- **No auth.** Anyone who can reach the signaling port can claim any free
+- **Auth is shared tokens only.** Any token holder can claim any free
   subdomain (one per connection, but many connections still drain the
-  pool). Don't expose it to the open internet without a firewall/VPN.
+  pool). See Auth & transport.
 - **No reconnect on the server side, none needed.** The server never dials
   out; it just reaps dead peers (heartbeat) and waits. The client owns
   reconnect.
@@ -339,10 +437,10 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
    own site blocks are never touched. Use a separate `BASE_DOMAIN`
    (e.g. `tun.example.com`) so tunnel hostnames can't collide with
    existing sites. See `SETUP.md §2b`.
-- **Firewall:** signaling port must be reachable by clients; `9000-9100`
-  only needs localhost (Caddy dials it) and the server binds them to
-  `127.0.0.1` anyway. `SETUP.md` opens `22/80/443/8081`, plus the
-  `TCP_PORT_RANGE` if raw TCP tunnels are enabled.
+- **Firewall:** clients reach signaling through Caddy on 443; the
+  signaling port and `9000-9100` are bound to `127.0.0.1` and only Caddy
+  dials them. `SETUP.md` opens `22/80/443`, plus the `TCP_PORT_RANGE`
+  if raw TCP tunnels are enabled.
 - **Raw TCP tunnels are public.** Whatever the client exposes with `--tcp`
   is reachable by anyone who can reach the VPS port; the app behind it
   must do its own auth (the built-in proxy does).
@@ -351,7 +449,12 @@ Note: some dev `.env` files contain a legacy `CADDY_PORT=8080`. It is
 
 ```
 node --check server.js client.js CaddyManager.js e2e.js
-npm test   # e2e.js: assign + echo, port-conflict skip, loopback-only
+npm test   # e2e.js: no AUTH_TOKENS -> exit 1, signaling site in
+           # snippet, 401 without/with bad token, client exits on 401,
+           # home page public + no token in it, /api/status 401 without
+           # admin token / with a client token, lists t1 live + tokens,
+           # keeps t1 as disconnected after kill,
+           # signaling loopback-only, signaling name reserved, assign + echo, port-conflict skip, loopback-only
            # bind, invalid subdomain, one tunnel per ws, garbage frame,
            # dead-owner takeover, disconnect cleanup, tcp tunnel public
            # bind + proxy CONNECT/http + 407, tcp range + live owner,
@@ -363,6 +466,14 @@ npm test   # e2e.js: assign + echo, port-conflict skip, loopback-only
 # garbage frame ('not json') crashes nothing ->
 # local down (fast close) -> local up (works, no restart) ->
 # server kill -> client reconnects + reclaims subdomain
+# Caddy reload survival (e2e has no Caddy): run a caddy:2 container
+# (--network host, http_port override), SIGNALING_HOST set, two
+# clients via ws://hrok.localhost:<port> — the first must NOT log
+# "Disconnected" when the second connects (it does without
+# stream_close_delay)
+# home page in a browser: copy buttons, admin login (wrong token ->
+# error, right -> table + real token in commands, 🔀 cycles), table
+# refreshes every 5s, stop the server -> "Connection lost" banner
 # if client.js touched: npm run build:linux and rerun the above
 # through dist/hrok (the exe); service verbs: hrok --startup ... ->
 # systemctl status hrok-<sub> -> hrok --remove ... (sudo prompt)
